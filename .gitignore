@@ -86,3 +86,10 @@ Thumbs.db
 /darner-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
+
+target/
+*.log
+*.exe
+*.pdb
+darner-settings.txt
+darner-settings.backup.txt

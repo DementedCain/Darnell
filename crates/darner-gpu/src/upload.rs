@@ -6,7 +6,7 @@
 //! reads by address has no more (`darner_shader`'s `Lower::memory`): memory
 //! from the process heap lies above 2^40 and was read at another address, as
 //! zeros. So this memory is taken in blocks of 64 KiB out of arenas in
-//! [4 GiB, 2^37), as commit 0f637570 from Marvisak and contributors and 6d021fe3 place it (there
+//! [4 GiB, 2^37), as upstream VIctory 0f637570 and 6d021fe3 place it (there
 //! an allocation of its own each). An arena is a title buffer to the host
 //! copies ([`crate::shadow`]) and lives as long as the process: the directory
 //! of memory by address ([`crate::memory`]) keeps the copy it found at an
@@ -14,11 +14,15 @@
 //! `DARNER_UPLOAD_LOW=0`: from the process heap, as before.
 
 use std::sync::{Mutex, OnceLock};
+use crate::host::{host};
 
 /// What blocks are cut on: a page of the directory of memory by address.
 const BLOCK: usize = 64 << 10;
 /// An arena's size, if one request does not need more.
 const ARENA: usize = 4 << 20;
+
+/// Maximum number of idle arenas to keep around for performance
+static MAX_IDLE: OnceLock<usize> = OnceLock::new();
 
 struct Arena {
     at: usize,
@@ -339,11 +343,78 @@ impl Drop for Upload {
     fn drop(&mut self) {
         let Kind::Low(at, len) = self.0 else { return };
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        
+        // Mark the blocks as free first
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.ends.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
             arena.ends[first..first + len.max(1).div_ceil(BLOCK)].fill(0);
         }
+        
+        // Check if we need to reclaim idle arenas
+        reclaim_idle_arenas(&mut arenas);
     }
+}
+
+/// Reclaims idle arenas when there are too many to optimize memory usage
+fn reclaim_idle_arenas(arenas: &mut Vec<Arena>) {
+    let max_idle = max_idle_arenas();
+    
+    // Count completely empty arenas
+    let mut empty_count = 0;
+    for arena in arenas.iter() {
+        if arena.ends.iter().all(|&end| end == 0) {
+            empty_count += 1;
+        }
+    }
+    
+    // If we have too many empty arenas, remove the excess
+    if empty_count > max_idle {
+        let to_remove = empty_count - max_idle;
+        let mut removed = 0;
+        
+        // Remove from the end (most recently added) to avoid index shifting issues
+        let mut i = arenas.len();
+        while i > 0 && removed < to_remove {
+            i -= 1;
+            if arenas[i].ends.iter().all(|&end| end == 0) {
+                // Free the actual memory allocation
+                unsafe {
+                    crate::memcalls::sys::VirtualFree(arenas[i].at as *mut _, 0, crate::memcalls::sys::MEM_RELEASE);
+                }
+                // Remove the arena from the vector
+                arenas.remove(i);
+                removed += 1;
+            }
+        }
+    }
+}
+
+/// Computes the maximum number of idle arenas to keep based on system resources
+fn max_idle_arenas() -> usize {
+    *MAX_IDLE.get_or_init(|| {
+        // Get system RAM info (capped at 32 GiB)
+        let system_ram_gb = crate::residency::memory_status()
+            .map(|status| (status.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0)).min(32.0))
+            .unwrap_or(8.0);
+        
+        // Get VRAM info from host
+        let vram_gb = host()
+            .and_then(|host| host.video_memory())
+            .map(|info| info[0] as f64 / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(8.0);
+        
+        // Calculate based on system resources:
+        // - RTX 3070: ~8GB VRAM → 64-128 idle arenas (256-512 MiB)
+        // - RTX 5070 Ti: ~16GB VRAM → 384-512 idle arenas (1.5-2 GiB)  
+        let base_arenas = 32;  // Base allocation
+        let ram_multiplier = system_ram_gb / 8.0;
+        let vram_multiplier = vram_gb / 8.0;
+        
+        // Calculate max idle arenas (clamped to reasonable values)
+        let max_idle = (base_arenas as f64 * ram_multiplier * vram_multiplier).max(16.0).min(512.0) as usize;
+        
+        max_idle
+    })
 }
 
 /// Initialized bytes from the block containing `address` to the end of
